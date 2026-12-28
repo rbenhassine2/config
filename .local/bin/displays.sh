@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+lock_file="${XDG_RUNTIME_DIR:-/tmp}/display-switch.lock"
+exec 9>"$lock_file"
+flock -w 10 9
+
 internal=""
 external=""
 
@@ -10,6 +14,43 @@ notify() {
     dunstify -a "displays" "$msg" 2>/dev/null || true
   elif command -v notify-send >/dev/null 2>&1; then
     notify-send -a "displays" "$msg" 2>/dev/null || true
+  fi
+}
+
+ensure_display() {
+  local sock display
+  xrandr --query >/dev/null 2>&1 && return 0
+
+  for sock in /tmp/.X11-unix/X*; do
+    [ -S "$sock" ] || continue
+    [ "$(stat -c %U "$sock" 2>/dev/null)" = "$(id -un)" ] || continue
+    display=":${sock##*X}"
+    if DISPLAY="$display" xrandr --query >/dev/null 2>&1; then
+      export DISPLAY="$display"
+      return 0
+    fi
+  done
+
+  for sock in /tmp/.X11-unix/X*; do
+    [ -S "$sock" ] || continue
+    display=":${sock##*X}"
+    if DISPLAY="$display" xrandr --query >/dev/null 2>&1; then
+      export DISPLAY="$display"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+ensure_prime() {
+  local providers nvidia_id modesetting_id
+  providers="$(xrandr --listproviders 2>/dev/null || true)"
+  nvidia_id="$(printf '%s\n' "$providers" | awk '/name:NVIDIA/ {for (i = 1; i <= NF; i++) if ($i == "id:") {print $(i + 1); exit}}')"
+  modesetting_id="$(printf '%s\n' "$providers" | awk '/name:modesetting/ {for (i = 1; i <= NF; i++) if ($i == "id:") {print $(i + 1); exit}}')"
+
+  if [ -n "$nvidia_id" ] && [ -n "$modesetting_id" ]; then
+    xrandr --setprovideroutputsource "$modesetting_id" "$nvidia_id" >/dev/null 2>&1 || true
   fi
 }
 
@@ -40,9 +81,30 @@ geom_of() {
 
 restart_bar() {
   if [ -x "$HOME/.local/bin/polybar-launch.sh" ]; then
-    nohup "$HOME/.local/bin/polybar-launch.sh" >/dev/null 2>&1 &
+    nohup "$HOME/.local/bin/polybar-launch.sh" >/dev/null 2>&1 9>&- &
     disown 2>/dev/null || true
   fi
+}
+
+prepare() {
+  if ! ensure_display; then
+    notify "No X display found"
+    return 1
+  fi
+  ensure_prime
+  find_outputs
+}
+
+enable_output() {
+  local out="$1" mode
+  if xrandr --output "$out" --auto --primary 2>/dev/null; then
+    return 0
+  fi
+
+  mode="$(xrandr --query 2>/dev/null | awk -v o="$out" '$1 == o {seen = 1; next} seen && /^[[:space:]]+[0-9]+x[0-9]+/ {print $1; exit}')"
+  [ -n "$mode" ] || return 1
+  xrandr --fb "$mode" >/dev/null 2>&1 || true
+  xrandr --output "$out" --mode "$mode" --primary
 }
 
 current_state() {
@@ -73,8 +135,12 @@ switch_to_external() {
     notify "No external display found"
     return 1
   fi
-  xrandr --output "$external" --auto --primary
-  [ -n "$internal" ] && xrandr --output "$internal" --off
+  if ! enable_output "$external"; then
+    notify "Failed to enable external display"
+    [ -n "$internal" ] && switch_to_internal
+    return 1
+  fi
+  [ -n "$internal" ] && xrandr --output "$internal" --off >/dev/null 2>&1 || true
   notify "Display: external"
   restart_bar
 }
@@ -84,8 +150,11 @@ switch_to_internal() {
     notify "No internal display found"
     return 1
   fi
-  xrandr --output "$internal" --auto --primary
-  [ -n "$external" ] && xrandr --output "$external" --off
+  if ! enable_output "$internal"; then
+    notify "Failed to enable internal display"
+    return 1
+  fi
+  [ -n "$external" ] && xrandr --output "$external" --off >/dev/null 2>&1 || true
   notify "Display: internal"
   restart_bar
 }
@@ -95,7 +164,10 @@ switch_to_mirror() {
     notify "Cannot mirror: need internal and external displays"
     return 1
   fi
-  xrandr --output "$external" --primary --auto --output "$internal" --auto --same-as "$external"
+  if ! xrandr --output "$external" --primary --auto --output "$internal" --auto --same-as "$external"; then
+    notify "Failed to set mirror mode"
+    return 1
+  fi
   notify "Display: mirror"
   restart_bar
 }
@@ -105,7 +177,10 @@ switch_to_extended() {
     notify "Cannot extend: need internal and external displays"
     return 1
   fi
-  xrandr --output "$external" --primary --auto --output "$internal" --auto --right-of "$external"
+  if ! xrandr --output "$external" --primary --auto --output "$internal" --auto --right-of "$external"; then
+    notify "Failed to set extended mode"
+    return 1
+  fi
   notify "Display: extended"
   restart_bar
 }
@@ -115,45 +190,81 @@ recover_internal() {
     notify "No internal display found"
     return 1
   fi
-  xrandr --output "$internal" --auto --primary
-  [ -n "$external" ] && xrandr --output "$external" --off
+  if ! enable_output "$internal"; then
+    notify "Failed to recover internal display"
+    return 1
+  fi
+  [ -n "$external" ] && xrandr --output "$external" --off >/dev/null 2>&1 || true
   notify "Recovery: internal screen enabled. If the lid is closed, open it."
   restart_bar
 }
 
 case "${1:-}" in
+  auto)
+    prepare || exit 1
+    if [ -n "$external" ]; then
+      switch_to_external
+    elif [ -n "$internal" ]; then
+      switch_to_internal
+    else
+      notify "No display found"
+      exit 1
+    fi
+    ;;
   external)
-    find_outputs
+    prepare || exit 1
     switch_to_external
     ;;
   internal)
-    find_outputs
+    prepare || exit 1
     switch_to_internal
     ;;
   mirror)
-    find_outputs
+    prepare || exit 1
     switch_to_mirror
     ;;
   extended)
-    find_outputs
+    prepare || exit 1
     switch_to_extended
     ;;
   recover)
-    find_outputs
+    prepare || exit 1
     recover_internal
     ;;
   cycle)
-    find_outputs
+    prepare || exit 1
     state="$(current_state)"
     case "$state" in
-      none | extended) switch_to_external ;;
-      external) switch_to_internal ;;
-      internal) switch_to_mirror ;;
-      mirror) switch_to_extended ;;
+      none)
+        if [ -n "$internal" ]; then
+          switch_to_internal
+        elif [ -n "$external" ]; then
+          switch_to_external
+        else
+          notify "No display found"
+          exit 1
+        fi
+        ;;
+      external)
+        switch_to_internal
+        ;;
+      internal)
+        if [ -n "$external" ]; then
+          switch_to_mirror
+        else
+          switch_to_internal
+        fi
+        ;;
+      mirror)
+        switch_to_extended
+        ;;
+      extended)
+        switch_to_external
+        ;;
     esac
     ;;
   *)
-    echo "usage: $0 {external|internal|mirror|extended|cycle|recover}" >&2
+    echo "usage: $0 {auto|external|internal|mirror|extended|cycle|recover}" >&2
     exit 1
     ;;
 esac

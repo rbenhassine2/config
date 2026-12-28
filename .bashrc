@@ -226,3 +226,67 @@ case ":$PATH:" in
 esac
 
 export EDITOR=nvim
+
+# OpenCode Go live shared-pool usage checker (reads stored key via stdin, never argv)
+go-usage() {
+  python3 - <<'PY'
+import datetime, json, subprocess, sys
+
+try:
+    exported = subprocess.check_output(["opencode", "auth", "export"], text=True, stderr=subprocess.PIPE)
+    items = json.loads(exported)
+except Exception as exc:
+    print(f"Failed to read OpenCode auth credentials: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+go = next((i for i in items if i.get("integrationID") == "opencode-go" and i.get("active")), None)
+if not go:
+    go = next((i for i in items if i.get("integrationID") == "opencode-go"), None)
+
+key = (go or {}).get("value", {}).get("key")
+if not key:
+    print("No active 'opencode-go' API key found. Run: opencode auth login", file=sys.stderr)
+    sys.exit(1)
+
+escaped_key = key.replace("\\", "\\\\").replace('"', '\\"')
+curl_cfg = f'header = "Authorization: Bearer {escaped_key}"\n'
+res = subprocess.run(
+    [
+        "curl",
+        "-sS",
+        "-w",
+        "\n%{http_code}",
+        "-K",
+        "-",
+        "-H",
+        "User-Agent: opencode/2.3.2",
+        "https://opencode.ai/zen/go/v1/usage",
+    ],
+    input=curl_cfg,
+    text=True,
+    capture_output=True,
+)
+if res.returncode != 0:
+    print(f"curl failed: {res.stderr.strip()}", file=sys.stderr)
+    sys.exit(res.returncode)
+
+body, _, status = res.stdout.rpartition("\n")
+if status != "200":
+    print(f"OpenCode Go usage API returned HTTP {status}: {body[:200]}", file=sys.stderr)
+    sys.exit(1)
+
+usage = json.loads(body).get("usage", {})
+for label, key_name in [("Rolling (5h)", "rolling"), ("Weekly", "weekly"), ("Monthly", "monthly")]:
+    info = usage.get(key_name, {})
+    pct = info.get("percent", "?")
+    st = info.get("status", "?")
+    raw_ts = info.get("resetsAt")
+    if raw_ts:
+        dt = datetime.datetime.fromisoformat(raw_ts.replace("Z", "+00:00")).astimezone()
+        reset_str = dt.strftime("%Y-%m-%d %H:%M %Z")
+    else:
+        reset_str = "unknown"
+    print(f"{label:<13}: {pct:>3}%  (status={st}, resets {reset_str})")
+PY
+}
+
